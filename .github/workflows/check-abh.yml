@@ -1,0 +1,368 @@
+name: Compare GFN-FF hydrogen bond storage
+on:
+  push:
+    branches: [verify/gfnff-abh-storage]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '2,1'
+      OMP_STACKSIZE: 128M
+      MKL_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cb3037401a84c7351fe27fe991e0388670df806f
+          persist-credentials: false
+      - name: Check base and prepare tools
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = cb3037401a84c7351fe27fe991e0388670df806f
+          sudo apt-get update -qq
+          sudo apt-get install -y libopenblas-dev ninja-build time gfortran
+          gfortran --version
+          cmake --version
+          free -m
+          echo "XTBPATH=$PWD" >> "$GITHUB_ENV"
+      - name: Check sparse marker against dense serial traversal
+        run: |
+          cat > oracle.f90 <<'F90'
+          program check
+             implicit none
+             type TGFFTopology
+                integer :: b_max, bond_hb_nr
+                integer, allocatable :: bond_hb_AH(:,:), bond_hb_B(:,:,:), bond_hb_Bn(:)
+             end type
+             type(TGFFTopology) :: t
+             integer, parameter :: n=11
+             logical, allocatable :: marks(:,:)
+             logical :: dense(n,n,n)
+             integer :: j,k,a,b,h,m,l,i,w,num,skipped,dup
+             real :: x(256)
+             integer, allocatable :: seed(:)
+             call random_seed(size=l)
+             allocate(seed(l),source=42)
+             call random_seed(put=seed)
+             allocate(t%bond_hb_AH(4,25),t%bond_hb_B(2,6,25),t%bond_hb_Bn(25))
+             num=0
+             skipped=0
+             dup=0
+             do i=0,999
+                w=mod(i,7)
+                m=mod(i,26)
+                t%bond_hb_nr=m
+                t%b_max=w
+                dense=.false.
+                do j=1,m
+                   call random_number(x)
+                   t%bond_hb_AH(:,j)=[1+int(3*x(1)),4+int(3*x(2)),1+int(4*x(3)),1]
+                   t%bond_hb_Bn(j)=int((w+1)*x(4))
+                   do k=1,t%bond_hb_Bn(j)
+                      t%bond_hb_B(:,k,j)=[7+int(5*x(4+k)),1+int(4*x(10+k))]
+                   end do
+                end do
+                call mark_first_abh(n,3,t,marks)
+                if (any(shape(marks)/=[w,m])) error stop "shape"
+                do j=1,m
+                   a=t%bond_hb_AH(1,j)
+                   h=t%bond_hb_AH(2,j)
+                   if (t%bond_hb_AH(3,j)>3) then
+                      if (any(marks(:,j))) error stop "excluded image"
+                      skipped=skipped+1
+                      cycle
+                   end if
+                   do k=1,t%bond_hb_Bn(j)
+                      b=t%bond_hb_B(1,k,j)
+                      num=num+1
+                      if (dense(a,b,h)) dup=dup+1
+                      if (marks(k,j).eqv.dense(a,b,h)) error stop "first occurrence"
+                      dense(a,b,h)=.true.
+                   end do
+                end do
+             end do
+             print *, "oracle: trials, entries, duplicates, excluded rows",i,num,dup,skipped
+             if (dup<1.or.skipped<1) error stop "missing coverage"
+          contains
+          ! Mark the first occurrence of each ordered (A,B,H) in bond order.
+          ! Different periodic images can repeat B in a row or A-H across rows.
+          subroutine mark_first_abh(n, ntrans, topo, first_abh)
+             implicit none
+             integer, intent(in) :: n, ntrans
+             type(TGFFTopology), intent(in) :: topo
+             logical, allocatable, intent(out) :: first_abh(:,:)
+             integer, allocatable :: last_h(:), previous(:), seen(:)
+             integer :: j, k, a, b, h, p
+          
+             allocate(first_abh(topo%b_max,topo%bond_hb_nr), source=.false.)
+             allocate(last_h(n), previous(topo%bond_hb_nr), seen(n), source=0)
+             do j = 1, topo%bond_hb_nr
+                if (maxval(topo%bond_hb_AH(3:4,j)) > ntrans) cycle
+                a = topo%bond_hb_AH(1,j)
+                h = topo%bond_hb_AH(2,j)
+          
+                ! Stamp the B atoms of earlier images of this A-H with the current row.
+                p = last_h(h)
+                do while (p /= 0)
+                   if (topo%bond_hb_AH(1,p) == a) then
+                      do k = 1, topo%bond_hb_Bn(p)
+                         seen(topo%bond_hb_B(1,k,p)) = j
+                      end do
+                   end if
+                   p = previous(p)
+                end do
+                previous(j) = last_h(h)
+                last_h(h) = j
+          
+                do k = 1, topo%bond_hb_Bn(j)
+                   b = topo%bond_hb_B(1,k,j)
+                   first_abh(k,j) = seen(b) /= j
+                   seen(b) = j
+                end do
+             end do
+          end subroutine mark_first_abh
+          end program check
+          F90
+          gfortran -std=f2008 -fcheck=all -Wall oracle.f90 -o oracle
+          ./oracle
+      - name: Build original and test
+        run: |
+          ulimit -s unlimited
+          cmake -B build -G Ninja -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release -DWITH_CPCMX=OFF -DWITH_TBLITE=OFF -DWITH_TESTS=ON -DWITH_OpenMP=ON
+          cmake --build build --parallel 4
+          cp build/xtb before
+          ctest --test-dir build --no-tests=error --output-on-failure -R '^xtb/'
+      - name: Apply candidate only on the runner and retest
+        run: |
+          ulimit -s unlimited
+          cat > candidate.diff <<'PATCH'
+          --- a/src/gfnff/gfnff_eg.f90
+          +++ b/src/gfnff/gfnff_eg.f90
+          @@ -199,7 +199,7 @@
+              real(wp), allocatable :: dist(:, :)
+              real(wp) :: ds(3,3)
+              real(wp) :: convF  !convergence factor alpha, aka ewald parameter 
+          -   logical, allocatable :: considered_ABH(:,:,:)
+          +   logical, allocatable :: first_abh(:,:)
+              real(wp) :: mcf_ees, mcf_ehb, mcf_nrep, mcf_s8
+                 if (version == gffVersion%mcgfnff2023) then
+                   mcf_nrep = 1.343608_wp        
+          @@ -567,10 +567,10 @@
+                 endif
+                 deallocate(dcn, dcndr)
+                 allocate(dEdcn(n),source=0.0_wp)
+          -      allocate(considered_ABH(topo%hb_mapNAB,topo%hb_mapNAB,topo%hb_mapNH), source=.false.)
+          +      call mark_first_abh(n, neigh%nTrans, topo, first_abh)
+           
+                !$omp parallel do default(none) reduction(+:g, ebond, sigma, dEdcn) &
+          -     !$omp shared(grab0, topo, neigh, param, rab0, rabdcn, xyz, at, hb_cn, hb_dcn, n, dhbcndL, considered_ABH) &
+          +     !$omp shared(grab0, topo, neigh, param, rab0, rabdcn, xyz, at, hb_cn, hb_dcn, n, dhbcndL, first_abh) &
+                !$omp private(i, k, iat, jat, ij, rab, rij, drij, drijdcn, t8, dr, dum, yy, &
+                !$omp& dx, dy, dz, t4, t5, t6, ati, atj, iTr)
+                 do i=1,neigh%nbond
+          @@ -587,12 +587,13 @@
+                    drijdcn=rabdcn(:,i)
+                    if (neigh%nr_hb(i).ge.1) then
+                      call egbond_hb(i,iat,jat,iTr,rab,rij,drij,drijdcn,hb_cn,hb_dcn,n,at,xyz,&
+          -                &ebond,g,sigma,param,topo,neigh,dEdcn,dhbcndL,considered_ABH)
+          +                &ebond,g,sigma,param,topo,neigh,dEdcn,dhbcndL,first_abh)
+                    else
+                      call egbond(i,iat,jat,iTr,rab,rij,drij,drijdcn,n,at,xyz,ebond,g,sigma,neigh,rab0,dEdcn)
+                    end if
+                 enddo
+                 !$omp end parallel do
+          +      deallocate(first_abh)
+                  call mctc_gemv(dcndL, dEdcn, sigma, alpha=1.0_wp, beta=1.0_wp)
+           
+                 deallocate(dcndL)
+          @@ -1030,8 +1031,46 @@
+           
+           !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+           
+          +! Mark the first occurrence of each ordered (A,B,H) in bond order.
+          +! Different periodic images can repeat B in a row or A-H across rows.
+          +subroutine mark_first_abh(n, ntrans, topo, first_abh)
+          +   implicit none
+          +   integer, intent(in) :: n, ntrans
+          +   type(TGFFTopology), intent(in) :: topo
+          +   logical, allocatable, intent(out) :: first_abh(:,:)
+          +   integer, allocatable :: last_h(:), previous(:), seen(:)
+          +   integer :: j, k, a, b, h, p
+          +
+          +   allocate(first_abh(topo%b_max,topo%bond_hb_nr), source=.false.)
+          +   allocate(last_h(n), previous(topo%bond_hb_nr), seen(n), source=0)
+          +   do j = 1, topo%bond_hb_nr
+          +      if (maxval(topo%bond_hb_AH(3:4,j)) > ntrans) cycle
+          +      a = topo%bond_hb_AH(1,j)
+          +      h = topo%bond_hb_AH(2,j)
+          +
+          +      ! Stamp the B atoms of earlier images of this A-H with the current row.
+          +      p = last_h(h)
+          +      do while (p /= 0)
+          +         if (topo%bond_hb_AH(1,p) == a) then
+          +            do k = 1, topo%bond_hb_Bn(p)
+          +               seen(topo%bond_hb_B(1,k,p)) = j
+          +            end do
+          +         end if
+          +         p = previous(p)
+          +      end do
+          +      previous(j) = last_h(h)
+          +      last_h(h) = j
+          +
+          +      do k = 1, topo%bond_hb_Bn(j)
+          +         b = topo%bond_hb_B(1,k,j)
+          +         first_abh(k,j) = seen(b) /= j
+          +         seen(b) = j
+          +      end do
+          +   end do
+          +end subroutine mark_first_abh
+          +
+           subroutine egbond_hb(i,iat,jat,iTr,rab,rij,drij,drijdcn,hb_cn,hb_dcn,n,at,xyz,e,&
+          -                &g,sigma,param,topo,neigh,dEdcn,dhbcndL,considered_ABH)
+          +                &g,sigma,param,topo,neigh,dEdcn,dhbcndL,first_abh)
+                 implicit none
+                 !Dummy
+                 type(TGFFData), intent(in) :: param
+          @@ -1051,7 +1090,7 @@
+                 real*8,intent(in)    :: hb_cn(n)
+                 real*8,intent(in)    :: hb_dcn(3,n,n)
+                 real(wp), intent(in) :: dhbcndL(3,3,n)
+          -      logical, intent(inout)  :: considered_ABH(topo%hb_mapNAB,topo%hb_mapNAB,topo%hb_mapNH)! only consider ABH triplets once; indep of iTr
+          +      logical, intent(in) :: first_abh(:,:)
+                 real*8,intent(inout) :: e
+                 real*8,intent(inout) :: g(3,n)
+                 real*8,intent(inout) :: sigma(3,3)
+          @@ -1059,9 +1098,8 @@
+                 real(wp) :: rbh(3),r2
+                 !Stack
+                 integer j,k
+          -      integer jA,jH,iTrA,iTrH,iTrB
+          +      integer jA,jH,iTrA,iTrH
+                 integer hbH,hbB,hbA
+          -      integer mapA,mapB,mapH
+                 real*8 dr,dum
+                 real*8 dx,dy,dz,vrab(3),dg(3)
+                 real*8 yy,zz
+          @@ -1142,17 +1180,10 @@
+                            sigma = sigma + zz*dhbcndL(:,:,jat)
+                          endif
+                          do k=1,topo%bond_hb_Bn(j)
+          +                  if (.not.first_abh(k,j)) cycle
+                             hbB = topo%bond_hb_B(1,k,j)
+          -                  iTrB= topo%bond_hb_B(2,k,j)
+          -                 ! only add gradient one time per ABH triple (independent of iTrB)
+          -                  mapA=topo%hb_mapABH(hbA)
+          -                  mapB=topo%hb_mapABH(hbB)
+          -                  mapH=topo%hb_mapABH(hbH)
+          -                 if(.not.considered_ABH(mapA,mapB,mapH)) then
+          -                   considered_ABH(mapA,mapB,mapH)=.true.
+          -                   dg=hb_dcn(:,hbB,hbH)*zz
+          -                   g(:,hbB)=g(:,hbB)-dg
+          -                 endif
+          +                  dg=hb_dcn(:,hbB,hbH)*zz
+          +                  g(:,hbB)=g(:,hbB)-dg
+                          end do
+                       end if
+                    end do
+          PATCH
+          git apply --check candidate.diff
+          git apply candidate.diff
+          git diff --check
+          git diff --stat
+          cmake --build build --parallel 4
+          cp build/xtb after
+          ctest --test-dir build --no-tests=error --output-on-failure -R '^xtb/'
+      - name: Compare individual gradients, energies, lattice gradients and process RSS
+        run: |
+          ulimit -s unlimited
+          python3 -u - <<'PY'
+          import itertools, math, os, random, statistics, subprocess
+          from pathlib import Path
+          root=Path.cwd()
+          out=root/"compare"
+          out.mkdir()
+          def water(n):
+              rng=random.Random(1)
+              lines=[str(n**3*3), "water grid, spacing 3.1 A"]
+              angle=math.radians(104.52)
+              for ijk in itertools.product(range(n),repeat=3):
+                  q=[rng.gauss(0,1) for _ in range(4)]
+                  w,x,y,z=[v/math.sqrt(sum(a*a for a in q)) for v in q]
+                  e1=(1-2*(y*y+z*z),2*(x*y+w*z),2*(x*z-w*y))
+                  e2=(2*(x*y-z*w),1-2*(x*x+z*z),2*(y*z+w*x))
+                  for elem,u,v in [('O',0,0),('H',1,0),('H',math.cos(angle),math.sin(angle))]:
+                      lines.append(elem+" "+" ".join(f"{3.1*i+0.9572*(a*u+b*v):.10f}" for i,a,b in zip(ijk,e1,e2)))
+              f=out/f"w{n**3}.xyz"
+              f.write_text("\n".join(lines)+"\n")
+              return f
+          
+          def run(f,t,tag,idx):
+              d=out/f"{f.stem}_{t}_{tag}_{idx}"
+              d.mkdir()
+              p=subprocess.run(["/usr/bin/time","-f","%M %e","-o","usage",str(root/tag),str(f),"--gfnff","--grad","--norestart"],
+                env=dict(os.environ,OMP_NUM_THREADS=str(t)),cwd=d,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=240)
+              if p.returncode or not (d/"gradient").is_file():
+                  print(p.stdout[-2200:],f,tag,t,p.returncode)
+                  raise RuntimeError("missing gradient")
+              mem,sec=map(float,(d/"usage").read_text().split())
+              energy=float((d/"energy").read_text().splitlines()[1].split()[1])
+              def read(name):
+                  s=(d/name).read_text().splitlines()[2:-1]
+                  assert len(s)>0 and len(s)%2==0
+                  v=[float(y) for x in s[len(s)//2:] for y in x.split()]
+                  assert len(v)==len(s)//2*3 and all(map(math.isfinite,v))
+                  return v
+              g=read("gradient")
+              l=read("gradlatt") if f.suffix==".vasp" else []
+              if l: assert len(l)==9
+              assert math.isfinite(energy)
+              print("sample",d.name,"energy",energy,"gradient entries",len(g),"lattice",len(l),"peak MiB",round(mem/1024,2),"s",sec,flush=True)
+              return energy,g,l,mem/1024,sec
+          
+          def compare(ref,trial):
+              assert all(len(ref[i])==len(trial[i]) for i in [1,2])
+              err=[abs(ref[0]-trial[0])]+[max((abs(a-b) for a,b in zip(ref[i],trial[i])),default=0) for i in [1,2]]
+              print("max abs delta E, gradient, lattice",*err,flush=True)
+              assert max(err)<1.e-9
+          
+          for f in [water(1),water(3),root/"assets/inputs/xyz/taxol.xyz",root/"assets/inputs/vasp/ammonia.vasp"]:
+              ref=run(f,1,"before",0)
+              compare(ref,run(f,1,"after",0))
+              for idx in range(3):
+                  compare(ref,run(f,2,"after",idx))
+              compare(ref,run(f,2,"before",0))
+          for n in [6,8,10]:
+              if n==10 and int(Path("/proc/meminfo").read_text().split()[1])<13000000: continue
+              f=water(n)
+              stats={"before":[],"after":[]}
+              ref=None
+              for idx in range(4 if n!=10 else 2):
+                  for tag in (["before","after"] if idx%2==0 else ["after","before"]):
+                      res=run(f,1,tag,idx)
+                      if ref is None: ref=res
+                      else: compare(ref,res)
+                      stats[tag].append(res[3:])
+              for tag,samples in stats.items():
+                  print("median",n**3,tag,len(samples),"peak MiB, s",*(statistics.median(x) for x in zip(*samples)),flush=True)
+          PY
+      - name: Confirm the periodic sample exercises actual duplicate triples
+        if: success() || failure()
+        run: |
+          ulimit -s unlimited
+          test -f after
+          python3 - <<'PY'
+          from pathlib import Path
+          f=Path('src/gfnff/gfnff_eg.f90')
+          s=f.read_text()
+          line="      call mark_first_abh(n, neigh%nTrans, topo, first_abh)"
+          assert s.count(line)==1
+          f.write_text(s.replace(line,line+"\n      print *, 'coverage:', sum(topo%bond_hb_Bn), count(first_abh), neigh%nTrans"))
+          PY
+          cmake --build build --parallel 4
+          mkdir coverage
+          cd coverage
+          OMP_NUM_THREADS=1 ../build/xtb ../assets/inputs/vasp/ammonia.vasp --gfnff --grad --norestart > out
+          grep 'coverage:' out
